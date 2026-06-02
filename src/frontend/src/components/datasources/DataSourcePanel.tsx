@@ -1,24 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { datasourceApi } from '../../api/datasourceApi';
-import { ContextItem, GdriveCredentialsState } from '../../types';
-
-const ModalShell: React.FC<{ open: boolean; onClose: () => void; title: string; children: React.ReactNode }> = ({ open, onClose, title, children }) => {
-  if (!open) return null;
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md rounded-[28px] border border-white/10 bg-slate-950/95 p-6 text-white shadow-2xl shadow-black/40">
-        <div className="mb-5 flex items-center justify-between gap-4">
-          <h3 className="text-lg font-semibold">{title}</h3>
-          <button className="rounded-full border border-white/10 px-3 py-1 text-sm text-slate-300 transition hover:bg-white/5" onClick={onClose} type="button">
-            Cerrar
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
-};
+import { ContextItem } from '../../types';
 
 const SectionCard: React.FC<{ title: string; subtitle?: string; children: React.ReactNode; action?: React.ReactNode }> = ({ title, subtitle, children, action }) => (
   <section className="rounded-[24px] border border-white/10 bg-white/[0.04] p-4 shadow-[0_20px_80px_rgba(0,0,0,0.18)] backdrop-blur">
@@ -37,12 +19,11 @@ export const DataSourcePanel: React.FC<{ projectId: string | null }> = ({ projec
   const [mapsUrl, setMapsUrl] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [status, setStatus] = useState<string | null>(null);
-  const [gdriveOpen, setGdriveOpen] = useState(false);
-  const [gdriveConnected, setGdriveConnected] = useState<GdriveCredentialsState>({ connected: false, client_id: null });
-  const [gdriveForm, setGdriveForm] = useState({ client_id: '', client_secret: '' });
+  const [gdriveConnected, setGdriveConnected] = useState(false);
   const [contextItems, setContextItems] = useState<ContextItem[]>([]);
   const [loadingContext, setLoadingContext] = useState(false);
   const [loadingDrive, setLoadingDrive] = useState(false);
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
 
   const projectLabel = useMemo(() => (projectId ? 'Proyecto activo' : 'Sin proyecto seleccionado'), [projectId]);
 
@@ -54,33 +35,47 @@ export const DataSourcePanel: React.FC<{ projectId: string | null }> = ({ projec
     return true;
   };
 
+  // Escuchar si Google Drive se conectó exitosamente (redirecto desde callback)
+  useEffect(() => {
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get('gdrive') === 'connected') {
+      setGdriveConnected(true);
+      setStatus('✓ Google Drive conectado exitosamente');
+      // Limpiar el query param de la URL
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []);
+
+  // Obtener session token del sessionStorage
+  useEffect(() => {
+    const token = sessionStorage.getItem('sessionToken');
+    setSessionToken(token);
+  }, []);
+
+  // Cargar contexto y estado de Google Drive
   useEffect(() => {
     const load = async () => {
       if (!projectId) {
         setContextItems([]);
-        setGdriveConnected({ connected: false, client_id: null });
+        setGdriveConnected(false);
         return;
       }
 
       setLoadingContext(true);
       try {
-        const [credentials, contextResponse] = await Promise.allSettled([
-          datasourceApi.getGdriveCredentials(),
-          datasourceApi.listContext(projectId),
-        ]);
-
-        if (credentials.status === 'fulfilled') {
-          const payload = credentials.value as GdriveCredentialsState;
-          setGdriveConnected(payload);
-          setGdriveForm({
-            client_id: payload.client_id ?? '',
-            client_secret: '',
-          });
+        // Cargar contexto
+        const contextResponse = await datasourceApi.listContext(projectId);
+        setContextItems(contextResponse.items ?? []);
+        
+        // Verificar estado real de Google Drive desde el backend
+        const statusResponse = await fetch(`/api/auth/google/status/${projectId}`);
+        if (statusResponse.ok) {
+          const statusData = await statusResponse.json();
+          setGdriveConnected(statusData.connected ?? false);
         }
-
-        if (contextResponse.status === 'fulfilled') {
-          setContextItems(contextResponse.value.items ?? []);
-        }
+      } catch (error) {
+        console.error('Error al cargar estado de Google Drive:', error);
+        setGdriveConnected(false);
       } finally {
         setLoadingContext(false);
       }
@@ -95,23 +90,47 @@ export const DataSourcePanel: React.FC<{ projectId: string | null }> = ({ projec
     setContextItems(response.items ?? []);
   };
 
-  const handleSaveDrive = async () => {
-    if (!requireProject()) return;
-    if (!gdriveForm.client_id.trim() || !gdriveForm.client_secret.trim()) {
-      setStatus('Completa client ID y client secret');
+  const handleConnectGoogle = async () => {
+    if (!requireProject() || !sessionToken) {
+      setStatus('Error: No se encontró sesión válida');
       return;
     }
 
-    setLoadingDrive(true);
     try {
-      await datasourceApi.saveGdriveCredentials(gdriveForm.client_id.trim(), gdriveForm.client_secret.trim());
-      setGdriveConnected({ connected: true, client_id: gdriveForm.client_id.trim() });
-      setStatus('Google Drive conectado y guardado');
-      setGdriveOpen(false);
+      // Hacer POST a /api/auth/google/start para obtener la URL de autorización
+      const response = await fetch(`/api/auth/google/start?project_id=${projectId}`, {
+        method: 'GET',
+        headers: {
+          'Authorization': `Bearer ${sessionToken}`,
+          'Content-Type': 'application/json',
+        },
+      });
+
+      if (!response.ok) {
+        throw new Error('Error al iniciar flujo de OAuth2');
+      }
+
+      const data = await response.json();
+      const authUrl = data.auth_url;
+
+      // Abrir URL de Google en popup
+      const popup = window.open(authUrl, 'google_auth', 'width=500,height=600');
+
+      if (!popup) {
+        setStatus('El navegador bloqueó el popup. Activa los popups.');
+        return;
+      }
+
+      // Escuchar cuando el popup se cierre
+      const interval = setInterval(() => {
+        if (popup.closed) {
+          clearInterval(interval);
+          setStatus('Ventana de autorización cerrada. Verifica si se conectó.');
+        }
+      }, 500);
+
     } catch (error: any) {
-      setStatus(error?.response?.data?.detail || 'No se pudieron guardar las credenciales');
-    } finally {
-      setLoadingDrive(false);
+      setStatus(error?.message || 'Error al conectar con Google');
     }
   };
 
@@ -156,18 +175,25 @@ export const DataSourcePanel: React.FC<{ projectId: string | null }> = ({ projec
 
       <SectionCard
         title="Google Drive"
-        subtitle={gdriveConnected.connected ? `Conectado${gdriveConnected.client_id ? ` · ${gdriveConnected.client_id}` : ''}` : 'Guarda credenciales una vez y luego importa archivos cuando quieras.'}
+        subtitle={gdriveConnected ? '✓ Conectado exitosamente' : 'Autoriza acceso a tu Google Drive para importar documentos automáticamente.'}
         action={
-          <button className="rounded-full border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/5" onClick={() => setGdriveOpen(true)} type="button">
-            Configurar
-          </button>
+          !gdriveConnected && (
+            <button 
+              className="rounded-full border border-white/10 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/5" 
+              onClick={handleConnectGoogle}
+              type="button"
+            >
+              Conectar
+            </button>
+          )
         }
       >
         <div className="flex gap-2">
           <button
             className="flex-1 rounded-2xl bg-white px-4 py-3 text-sm font-semibold text-slate-950 transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             onClick={handleImportDrive}
-            disabled={!projectId || loadingDrive || !gdriveConnected.connected}
+            disabled={!projectId || loadingDrive || !gdriveConnected}
+            title={!gdriveConnected ? 'Conecta Google Drive primero' : ''}
             type="button"
           >
             {loadingDrive ? 'Procesando…' : 'Importar archivos'}
@@ -251,33 +277,6 @@ export const DataSourcePanel: React.FC<{ projectId: string | null }> = ({ projec
       </SectionCard>
 
       {status && <div className="rounded-2xl border border-white/10 bg-white/[0.05] px-4 py-3 text-sm text-slate-200">{status}</div>}
-
-      <ModalShell open={gdriveOpen} onClose={() => setGdriveOpen(false)} title="Conectar Google Drive">
-        <div className="space-y-3">
-          <input
-            className="w-full rounded-2xl border border-white/10 bg-slate-900/70 px-4 py-3 text-sm outline-none placeholder:text-slate-500 focus:border-indigo-400/70 focus:ring-2 focus:ring-indigo-500/20"
-            placeholder="Client ID"
-            value={gdriveForm.client_id}
-            onChange={(e) => setGdriveForm((prev) => ({ ...prev, client_id: e.target.value }))}
-          />
-          <input
-            className="w-full rounded-2xl border border-white/10 bg-slate-900/70 px-4 py-3 text-sm outline-none placeholder:text-slate-500 focus:border-indigo-400/70 focus:ring-2 focus:ring-indigo-500/20"
-            placeholder="Client Secret"
-            type="password"
-            value={gdriveForm.client_secret}
-            onChange={(e) => setGdriveForm((prev) => ({ ...prev, client_secret: e.target.value }))}
-          />
-          <p className="text-xs leading-5 text-slate-400">Se guardan tus credenciales y luego puedes pulsar <span className="text-slate-200">Importar archivos</span> cuando quieras sincronizar Drive.</p>
-          <button
-            className="w-full rounded-2xl bg-indigo-500 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
-            onClick={handleSaveDrive}
-            disabled={loadingDrive}
-            type="button"
-          >
-            {loadingDrive ? 'Guardando…' : 'Guardar credenciales'}
-          </button>
-        </div>
-      </ModalShell>
     </div>
   );
 };

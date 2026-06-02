@@ -23,6 +23,7 @@ from infrastructure.persistence.mongo_client import get_mongo_db, close_mongo_cl
 # Importar controllers
 from infrastructure.controllers.auth_middleware import AuthMiddleware
 from infrastructure.controllers.auth_controller import setup_auth_routes
+from infrastructure.controllers.oauth_controller import setup_google_oauth_routes
 from infrastructure.controllers.contact_controller import setup_contact_routes
 from infrastructure.controllers.chat_controller import setup_chat_routes
 from infrastructure.controllers.project_controller import setup_project_routes
@@ -47,10 +48,25 @@ class Settings(BaseSettings):
     n8n_webhook_secret: str = "super_secret_n8n_key_change_in_prod"
     internal_secret: str = "super_secret_internal_key_change_in_prod"
 
+    # Opciones TLS para llamadas salientes a n8n (si usas n8n con certificado auto-firmado)
+    # Setea N8N_SKIP_TLS_VERIFY=true en el .env para desactivar la verificación TLS
+    n8n_skip_tls_verify: bool = False
+
     # IA - Gemini
     ai_key: str = ""
     ai_model: str = "gemini-2.5-flash"
     ai_max_tokens: int = 4096
+
+    # Google OAuth2 (Drive)
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    google_redirect_uri: str = "http://localhost:8000/api/auth/google/callback"
+    
+    # Cifrado de tokens
+    encryption_key: str = ""  # Base64-encoded Fernet key
+    
+    # Frontend
+    frontend_url: str = "http://localhost:5173"
 
     # CORS
     cors_origins: str = "http://localhost:5173,http://localhost:80"
@@ -190,6 +206,7 @@ def create_app() -> FastAPI:
 
     # Rutas de API
     setup_auth_routes(app)
+    setup_google_oauth_routes(app)
     setup_contact_routes(app)
     setup_chat_routes(app)
     setup_project_routes(app)

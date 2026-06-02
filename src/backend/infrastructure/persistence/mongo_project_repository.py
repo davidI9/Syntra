@@ -32,6 +32,8 @@ class MongoProjectRepository(ProjectRepository):
             created_at=doc["created_at"],
             updated_at=doc["updated_at"],
             message_history=doc.get("message_history", []),
+            gdrive_refresh_token=doc.get("gdrive_refresh_token"),
+            gdrive_connected_at=doc.get("gdrive_connected_at"),
         )
         return project
 
@@ -47,6 +49,8 @@ class MongoProjectRepository(ProjectRepository):
                 created_at=doc["created_at"],
                 updated_at=doc["updated_at"],
                 message_history=doc.get("message_history", []),
+                gdrive_refresh_token=doc.get("gdrive_refresh_token"),
+                gdrive_connected_at=doc.get("gdrive_connected_at"),
             )
             projects.append(project)
         return projects

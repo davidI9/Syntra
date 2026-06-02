@@ -18,6 +18,7 @@ from domain.repositories.context_repository import ContextRepository
 from infrastructure.persistence.mongo_google_drive_credentials_repository import MongoGoogleDriveCredentialsRepository
 from domain.models.context_chunk import ContextChunk
 from datetime import datetime
+import traceback
 
 
 def setup_datasource_routes(app):
@@ -85,7 +86,10 @@ def setup_datasource_routes(app):
 
     @app.post("/api/datasources/gdrive/import", response_model=DataSourceResponse)
     async def import_gdrive_sources(request: Request):
-        """Disparar importación de Google Drive usando las credenciales guardadas"""
+        """
+        Disparar importación de Google Drive usando OAuth2.
+        Llama al webhook de n8n con el project_id.
+        """
         auth_middleware: AuthMiddleware = request.app.state.auth_middleware
         try:
             session = await auth_middleware.verify_token(request)
@@ -93,7 +97,6 @@ def setup_datasource_routes(app):
             raise e
 
         project_repo: ProjectRepository = request.app.state.project_repo
-        repo: MongoGoogleDriveCredentialsRepository = request.app.state.gdrive_credentials_repo
 
         command_data = await request.json()
         project_id = command_data.get("project_id")
@@ -106,19 +109,49 @@ def setup_datasource_routes(app):
         if project.api_key_used != session.get("key_hash"):
             raise HTTPException(status_code=403, detail="No autorizado")
 
-        credentials = await repo.get_by_api_key(session.get("key_hash"))
-        if not credentials:
-            raise HTTPException(status_code=400, detail="No hay credenciales de Google Drive guardadas")
+        # Verificar que Google Drive está conectado
+        if not project.gdrive_refresh_token:
+            raise HTTPException(status_code=400, detail="Google Drive no está conectado para este proyecto")
 
-        gdrive_handler: AddGdriveSourceHandler = request.app.state.gdrive_handler
-        command = AddGdriveSourceCommand(
-            project_id=project_id,
-            client_id=credentials.client_id,
-            client_secret=credentials.client_secret,
+        # Llamar al webhook de n8n
+        settings = request.app.state.settings
+        n8n_webhook_url = settings.n8n_gdrive_webhook_url
+        n8n_secret = settings.n8n_webhook_secret
+
+        if not n8n_webhook_url:
+            raise HTTPException(status_code=500, detail="Webhook de n8n no configurado")
+
+        try:
+            import httpx
+            # Respetar la configuración que permite omitir la verificación TLS
+            skip_verify = bool(getattr(settings, "n8n_skip_tls_verify", False))
+            verify_flag = False if skip_verify else True
+            async with httpx.AsyncClient(timeout=30, verify=verify_flag) as client:
+                response = await client.post(
+                    n8n_webhook_url,
+                    json={"project_id": project_id},
+                    headers={"X-Webhook-Secret": n8n_secret},
+                )
+                if response.status_code not in [200, 202, 204]:
+                    # Registrar y devolver error genérico
+                    print("Error en webhook de n8n:", response.status_code, response.text)
+                    raise HTTPException(
+                        status_code=500,
+                        detail="Error en webhook de n8n. Revisa los logs del servidor."
+                    )
+        except httpx.RequestError as e:
+            print("RequestError llamando a n8n:", str(e))
+            traceback.print_exc()
+            raise HTTPException(status_code=500, detail="Error de red al conectar con n8n. Revisa los logs del servidor.")
+        except Exception as e:
+            print("Excepción en import_gdrive_sources:")
+            traceback.print_exc()
+            raise HTTPException(status_code=500, detail="Error interno al iniciar importación. Revisa los logs del servidor.")
+
+        return DataSourceResponse(
+            status="processing",
+            message="Importación de Google Drive iniciada. Se añadirán los documentos pronto."
         )
-        result = await gdrive_handler.handle(command)
-
-        return DataSourceResponse(status=result.get("status", "processing"), message=result.get("message", "Procesando Google Drive"))
 
     @app.post("/api/datasources/gmaps", response_model=DataSourceResponse)
     async def add_gmaps_source(request: Request):
